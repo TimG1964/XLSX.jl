@@ -285,8 +285,63 @@ end
         XLSX.writetable(outfile, [[1, 2], [3, 4]], ["a", "b"]; overwrite=true)
         SAVE_FILES && save_outfile(outfile)
 
-        @test_throws XLSX.XLSXError XLSX.readtable(outfile, 1, "not a range")
-        @test_throws XLSX.XLSXError XLSX.readtable(outfile, 1, "A1:B2")  # cell range, not columns
+        @test throws_with(() -> XLSX.readtable(outfile, 1, "not a range"), "column range", "cell range")
+        @test throws_with(() -> XLSX.readtable(outfile, 1, "A1"), "column range")   # a cell, not a range
+
+        isfile(outfile) && rm(outfile)
+    end
+
+    # A cell range reads only its rows: the first is the header, the last the last row read.
+    # It used to give its columns only, so `gettable(sheet, "A6:C21")` read the first table
+    # on the sheet (OpenDocumentSpreadsheets.jl issue #14).
+    @testset "readtable - a cell range reads its rows" begin
+        outfile = "read_cellrange.xlsx"
+        XLSX.openxlsx(outfile; mode="w") do xf
+            s = xf[1]
+            s["A1:C1"] = ["Team" "Quiz" "Place"]
+            for r in 2:4; s[r, 1] = "team $r"; s[r, 2] = "q"; s[r, 3] = r; end
+            # row 5 empty
+            s["A6:C6"] = ["Quizzer" "Team" "Score"]
+            for r in 7:21; s[r, 1] = "quizzer $r"; s[r, 2] = "t"; s[r, 3] = 10r; end
+            s[22, 1] = "Total"; s[22, 2] = "-"; s[22, 3] = 0   # just past the second range
+        end
+        SAVE_FILES && save_outfile(outfile)
+        sheet = XLSX.sheetnames(XLSX.readxlsx(outfile))[1]
+
+        readers = [
+            "readtable" => (r; kw...) -> XLSX.readtable(outfile, sheet, r; kw...),
+            "readtable, cursor" => (r; kw...) -> (XLSX._READTABLE_SCAN[] = false;
+                                                 try XLSX.readtable(outfile, sheet, r; kw...) finally XLSX._READTABLE_SCAN[] = true end),
+            "readtable, cache" => (r; kw...) -> (XLSX._READTABLE_VALUE_ROWS[] = false;
+                                                try XLSX.readtable(outfile, sheet, r; kw...) finally XLSX._READTABLE_VALUE_ROWS[] = true end),
+            "gettable" => (r; kw...) -> XLSX.gettable(XLSX.readxlsx(outfile)[sheet], r; kw...),
+            "gettable, uncached" => (r; kw...) -> XLSX.openxlsx(f -> XLSX.gettable(f[sheet], r; kw...), outfile; enable_cache=false),
+        ]
+        for (name, read_table) in readers
+            @testset "$name" begin
+                t1 = read_table("A1:C4")
+                @test Tables.columnnames(t1) == [:Team, :Quiz, :Place]
+                @test Tables.getcolumn(t1, :Place) == [2, 3, 4]
+                t2 = read_table("A6:C21")
+                @test Tables.columnnames(t2) == [:Quizzer, :Team, :Score]
+                @test Tables.getcolumn(t2, :Score) == 10 .* (7:21)   # stops at row 21, not 22
+                @test Tables.getcolumn(read_table("A6:C10"), :Score) == [70, 80, 90, 100]
+                @test Tables.columnnames(read_table("B6:C21")) == [:Team, :Score]
+                # the other keywords still apply inside the range
+                t3 = read_table("A1:C8"; stop_in_empty_row=false, keep_empty_rows=true)
+                @test length(Tables.getcolumn(t3, 1)) == 7 && ismissing(Tables.getcolumn(t3, 1)[4])
+                @test Tables.getcolumn(read_table("A6:C21"; stop_in_row_function=r -> r[:Score] == 100), :Score) == [70, 80, 90]
+                @test Tables.getcolumn(read_table("A6:C21"; first_row=6), :Score) == 10 .* (7:21)
+                @test throws_with(() -> read_table("A6:C21"; first_row=7), "first_row")
+                @test Tables.columnnames(read_table("A7:C9"; header=false)) == [:A, :B, :C]
+                # a column range is unchanged: the first table
+                @test Tables.getcolumn(read_table("A:C"), :Place) == [2, 3, 4]
+            end
+        end
+        @test Tables.getcolumn(XLSX.readtable(outfile, sheet, XLSX.CellRange("A6:C21")), :Score) == 10 .* (7:21)
+        @test XLSX.readto(outfile, sheet, "A6:C21", DataFrames.DataFrame).Score == 10 .* (7:21)
+        rows = collect(XLSX.eachtablerow(XLSX.readxlsx(outfile)[sheet], "A6:C21"))
+        @test length(rows) == 15 && rows[end][:Score] == 210
 
         isfile(outfile) && rm(outfile)
     end
